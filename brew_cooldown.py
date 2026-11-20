@@ -2,6 +2,7 @@
 
 import argparse
 import contextlib
+import datetime
 import fcntl
 import hashlib
 import json
@@ -14,6 +15,7 @@ import sys
 import tempfile
 import time
 from urllib.parse import quote
+import urllib.request
 
 DAY = 86400
 SHA256 = re.compile(r"[0-9a-f]{64}\Z")
@@ -82,6 +84,15 @@ def fingerprint(kind, data):
     return digest(candidate)
 
 
+def remaining(record, now, days):
+    """Age counts from the earlier of local first sighting and official publication."""
+    start = record["first_seen"]
+    published = record.get("published")
+    if published is not None and published <= now:
+        start = min(start, published)
+    return max(0, days * DAY - (now - start))
+
+
 def observe(entries, key, candidate, now, days):
     """Only the currently observed fingerprint accumulates age; A→B→A resets."""
     record = entries.get(key)
@@ -90,7 +101,60 @@ def observe(entries, key, candidate, now, days):
         record = {"fingerprint": candidate, "first_seen": now, "last_seen": now}
         entries[key] = record
     record["last_seen"] = now
-    return max(0, days * DAY - (now - record["first_seen"]))
+    return remaining(record, now, days)
+
+
+class PublicationDates:
+    """When did the current recipe land in an official tap? Read from GitHub commit history.
+
+    Only homebrew/core and homebrew/cask are looked up: their commits are made by
+    Homebrew's CI. Third-party tap owners control their own commit dates, so those
+    taps keep the local observation clock. Any failure falls back to that clock.
+    """
+    REPOS = {"homebrew/core": "Homebrew/homebrew-core", "homebrew/cask": "Homebrew/homebrew-cask"}
+    PATH = re.compile(r"(?:Formula|Casks)/(?:[A-Za-z0-9@+_.-]+/)*[A-Za-z0-9@+_.-]+\.rb\Z")
+
+    def __init__(self, enabled=True):
+        self.enabled = enabled
+        self.token = None
+        self.token_loaded = False
+
+    def github_token(self):
+        if not self.token_loaded:
+            self.token_loaded = True
+            self.token = os.environ.get("GITHUB_TOKEN") or os.environ.get("HOMEBREW_GITHUB_API_TOKEN")
+            if not self.token:
+                with contextlib.suppress(OSError, subprocess.SubprocessError):
+                    result = subprocess.run(["gh", "auth", "token"], text=True,
+                                            capture_output=True, timeout=10)
+                    if result.returncode == 0 and result.stdout.strip():
+                        self.token = result.stdout.strip()
+        return self.token
+
+    def lookup(self, data):
+        repo = self.REPOS.get(data.get("tap"))
+        path, head = data.get("ruby_source_path"), data.get("tap_git_head")
+        if (not self.enabled or not repo or not isinstance(path, str) or not self.PATH.fullmatch(path)
+                or ".." in path.split("/") or not isinstance(head, str) or not GIT_REVISION.fullmatch(head)):
+            return None
+        url = (f"https://api.github.com/repos/{repo}/commits"
+               f"?path={quote(path, safe='/')}&sha={head}&per_page=1")
+        headers = {"Accept": "application/vnd.github+json", "User-Agent": "brew-cooldown"}
+        if self.github_token():
+            headers["Authorization"] = f"Bearer {self.token}"
+        try:
+            with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=15) as response:
+                commits = json.load(response)
+            date = commits[0]["commit"]["committer"]["date"]
+            published = datetime.datetime.strptime(date, "%Y-%m-%dT%H:%M:%SZ").replace(
+                tzinfo=datetime.timezone.utc).timestamp()
+        except (OSError, ValueError, KeyError, IndexError, TypeError) as exc:
+            # Rate limits and outages: stop asking for the rest of this run.
+            self.enabled = False
+            print(f"Publication dates unavailable ({exc}); using local observation only.",
+                  file=sys.stderr, flush=True)
+            return None
+        return published if math.isfinite(published) and published > 0 else None
 
 
 @contextlib.contextmanager
@@ -112,6 +176,10 @@ def state_file(path):
                                        for k in ("first_seen", "last_seen"))
                             or not 0 <= value["first_seen"] <= value["last_seen"]):
                         raise ValueError("invalid observation")
+                    published = value.get("published")
+                    if published is not None and not (
+                            isinstance(published, (float, int)) and math.isfinite(published) and published > 0):
+                        raise ValueError("invalid publication date")
             except (ValueError, KeyError, TypeError, AttributeError) as exc:
                 raise CooldownError(f"invalid state file {path}: {exc}") from exc
         else:
@@ -343,9 +411,10 @@ puts "BREW_COOLDOWN_TARGET=" + JSON.generate(identities)
 
 
 class Planner:
-    def __init__(self, brew, entries, days, now, exclusions=()):
+    def __init__(self, brew, entries, days, now, exclusions=(), dates=None):
         self.brew, self.entries, self.days, self.now = brew, entries, days, now
         self.exclusions = exclusions
+        self.dates = dates or PublicationDates(enabled=False)
         self.data = {}
         self.aliases = {}
         self.waits = {}
@@ -361,7 +430,15 @@ class Planner:
                 self.aliases[kind, alias] = key
         state_key = ":".join(key)
         try:
-            self.waits[key] = observe(self.entries, state_key, fingerprint(kind, data), self.now, self.days)
+            wait = observe(self.entries, state_key, fingerprint(kind, data), self.now, self.days)
+            record = self.entries[state_key]
+            # One lookup per candidate fingerprint; failures retry on a later run.
+            if wait > 0 and "published" not in record:
+                published = self.dates.lookup(data)
+                if published is not None:
+                    record["published"] = published
+                    wait = remaining(record, self.now, self.days)
+            self.waits[key] = wait
         except CooldownError as exc:
             self.errors[key] = str(exc)
             self.entries.pop(state_key, None)
@@ -545,6 +622,8 @@ def main(argv=None):
     parser.add_argument("--only", action="append", default=[], metavar="NAME", help="select installed package (repeatable)")
     parser.add_argument("--exclude", action="append", default=[], metavar="NAME", help="exclude package, including as dependency")
     parser.add_argument("--verbose", action="store_true", help="show every dependency blocker and unchecked formula")
+    parser.add_argument("--local-only", action="store_true",
+                        help="ignore official publication dates; count only from local first sighting")
     parser.add_argument("--state", type=Path, default=Path(os.environ.get("XDG_STATE_HOME", str(Path.home() / ".local/state"))) / "brew-cooldown/state.json")
     args = parser.parse_args(argv)
     try:
@@ -552,7 +631,8 @@ def main(argv=None):
         brew.check_environment()
         installed = brew.info()
         with state_file(args.state) as state:
-            planner = Planner(brew, state["candidates"], args.days, time.time(), args.exclude)
+            planner = Planner(brew, state["candidates"], args.days, time.time(), args.exclude,
+                              PublicationDates(enabled=not args.local_only))
             roots = []
             matched = set()
             for kind, field in (("formula", "formulae"), ("cask", "casks")):
@@ -574,7 +654,9 @@ def main(argv=None):
                 raise CooldownError(f"not installed or unresolved: {', '.join(sorted(set(args.only) - matched))}")
             planner.resolve_exclusions()
             brew.security_warnings(verbose=args.verbose)
-            print(f"{args.command.capitalize()}: {args.days}-day observation cooldown; {len(roots)} outdated candidates", flush=True)
+            base = "local first sighting" if args.local_only else "publication or local first sighting"
+            print(f"{args.command.capitalize()}: {args.days}-day cooldown since {base}; "
+                  f"{len(roots)} outdated candidates", flush=True)
             if not args.verbose:
                 print("Use --verbose for dependency details.", flush=True)
             failed = False

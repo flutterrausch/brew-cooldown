@@ -1,3 +1,4 @@
+import contextlib
 import copy
 import json
 from pathlib import Path
@@ -6,7 +7,10 @@ import unittest
 import subprocess
 from unittest.mock import patch
 
-from brew_cooldown import Brew, CooldownError, DAY, Planner, fingerprint, main, observe, state_file
+import io
+
+from brew_cooldown import (Brew, CooldownError, DAY, Planner, PublicationDates, fingerprint, main,
+                           observe, remaining, state_file)
 
 
 def formula(name="example", **changes):
@@ -408,6 +412,9 @@ class ExecutionTests(unittest.TestCase):
         scanner = patch.object(Brew, "security_warnings")
         self.scanner = scanner.start()
         self.addCleanup(scanner.stop)
+        offline = patch.object(PublicationDates, "lookup", return_value=None)
+        offline.start()
+        self.addCleanup(offline.stop)
 
     def test_cask_archive_failure_prevents_execution(self):
         candidate = cask(outdated=True)
@@ -471,6 +478,88 @@ class ExecutionTests(unittest.TestCase):
             self.assertEqual(args[0], ["brew", "upgrade", "--no-ask", "--cask", "app"])
             for setting in ("HOMEBREW_NO_AUTO_UPDATE", "HOMEBREW_NO_INSTALL_CLEANUP", "HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK"):
                 self.assertEqual(kwargs["env"][setting], "1")
+
+
+class FakeDates:
+    def __init__(self, published):
+        self.published, self.calls = published, 0
+
+    def lookup(self, data):
+        self.calls += 1
+        return self.published
+
+
+def official(**changes):
+    return formula(**({"ruby_source_path": "Formula/e/example.rb", "tap_git_head": "c" * 40} | changes))
+
+
+class PublicationTests(unittest.TestCase):
+    def test_earlier_of_publication_and_first_sighting(self):
+        record = {"first_seen": 100 + 5 * DAY, "last_seen": 100 + 5 * DAY}
+        self.assertEqual(remaining(record, 100 + 5 * DAY, 7), 7 * DAY)
+        self.assertEqual(remaining(record | {"published": 100}, 100 + 5 * DAY, 7), 2 * DAY)
+        # A publication date later than the local sighting never extends the wait.
+        self.assertEqual(remaining({"first_seen": 100, "last_seen": 100, "published": 100 + DAY}, 100, 7), 7 * DAY)
+        # A future date (clock skew) is ignored.
+        self.assertEqual(remaining(record | {"published": 100 + 9 * DAY}, 100 + 5 * DAY, 7), 7 * DAY)
+
+    def test_planner_caches_lookup_per_fingerprint(self):
+        entries, dates = {}, FakeDates(100)
+        planner = Planner(FakeBrew(), entries, 7, 100 + 8 * DAY, dates=dates)
+        key = planner.add("formula", official())
+        self.assertEqual(planner.waits[key], 0)
+        Planner(FakeBrew(), entries, 7, 100 + 9 * DAY, dates=dates).add("formula", official())
+        self.assertEqual(dates.calls, 1)
+        changed = Planner(FakeBrew(), entries, 7, 100 + 9 * DAY, dates=FakeDates(None))
+        key = changed.add("formula", official(revision=1))
+        self.assertEqual(changed.waits[key], 7 * DAY)
+        self.assertNotIn("published", entries["formula:homebrew/core/example"])
+
+    def test_no_lookup_once_locally_aged(self):
+        entries, dates = {}, FakeDates(100)
+        observe(entries, "formula:homebrew/core/example", fingerprint("formula", official()), 100, 7)
+        Planner(FakeBrew(), entries, 7, 100 + 8 * DAY, dates=dates).add("formula", official())
+        self.assertEqual(dates.calls, 0)
+
+    def response(self, body):
+        return patch("brew_cooldown.urllib.request.urlopen",
+                     return_value=contextlib.nullcontext(io.BytesIO(json.dumps(body).encode())))
+
+    def test_lookup_reads_commit_date_at_snapshot(self):
+        dates = PublicationDates()
+        dates.token_loaded = True
+        body = [{"commit": {"committer": {"date": "2026-11-18T23:58:33Z"}}}]
+        with self.response(body) as urlopen:
+            self.assertEqual(dates.lookup(official()), 1795046313)
+        url = urlopen.call_args[0][0].full_url
+        self.assertIn("repos/Homebrew/homebrew-core/commits?path=Formula/e/example.rb&sha=" + "c" * 40, url)
+
+    def test_lookup_skips_untrusted_or_malformed_sources(self):
+        dates = PublicationDates()
+        with patch("brew_cooldown.urllib.request.urlopen") as urlopen:
+            for data in (official(tap="vendor/tap"), official(ruby_source_path="Formula/../x.rb"),
+                         official(ruby_source_path="Formula/e/x.rb?a=b"), official(tap_git_head="main"),
+                         formula()):
+                self.assertIsNone(dates.lookup(data))
+            self.assertIsNone(PublicationDates(enabled=False).lookup(official()))
+            urlopen.assert_not_called()
+
+    def test_lookup_failure_disables_further_requests(self):
+        dates = PublicationDates()
+        dates.token_loaded = True
+        with patch("brew_cooldown.urllib.request.urlopen", side_effect=OSError("rate limited")) as urlopen, \
+                patch("builtins.print"):
+            self.assertIsNone(dates.lookup(official()))
+            self.assertIsNone(dates.lookup(official()))
+            self.assertEqual(urlopen.call_count, 1)
+
+    def test_invalid_publication_in_state_rejected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "state.json"
+            path.write_text(json.dumps({"schema": 1, "candidates": {"p": {
+                "fingerprint": "a" * 64, "first_seen": 1, "last_seen": 2, "published": "soon"}}}))
+            with self.assertRaises(CooldownError), state_file(path):
+                pass
 
 
 if __name__ == "__main__":

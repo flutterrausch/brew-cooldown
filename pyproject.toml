@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "brew-cooldown"
 version = "0.1.0"
-description = "Conservative local observation cooldown for Homebrew upgrades"
+description = "Conservative publication-age cooldown for Homebrew upgrades"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = []

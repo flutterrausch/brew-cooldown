@@ -20,7 +20,21 @@ The scan has a 60-second timeout and does not cover casks. No findings is
 not evidence that every installed package is safe. Normal cooldown, pin, and
 exclusion rules still apply.
 
-The first observation starts the clock, even for a release published long ago.
+The clock starts at the earlier of two moments: when this tool first saw the
+candidate locally, and when the current recipe was published in `homebrew/core` or
+`homebrew/cask`. The publication date is the committer date of the newest commit
+touching the recipe file at the API snapshot's `tap_git_head`, read once per
+candidate fingerprint from the GitHub commits API and cached in state. Those
+commits come from Homebrew's CI (BrewTestBot), so a bottle commit counts as
+publication. A token from `GITHUB_TOKEN`, `HOMEBREW_GITHUB_API_TOKEN` or
+`gh auth token` is used when present; without one GitHub allows 60 requests per
+hour. Any lookup failure (rate limit, offline) disables lookups for the rest of
+the run and falls back to the local clock; failed lookups retry on a later run.
+Third-party taps always use the local clock because their owners control commit
+dates. `--local-only` disables lookups entirely. A metadata-only fingerprint change
+(for example a Homebrew schema change) therefore no longer restarts a long wait for
+official packages, while a genuinely new recipe gets a new commit date.
+
 Run `brew update` before invoking this tool to fetch current metadata. The tool
 itself disables automatic Homebrew updates while inspecting and upgrading. It clears
 inherited forced API refreshes and checks effective Homebrew configuration before
@@ -39,7 +53,7 @@ Git revision is included because recipes may load shared helpers: even unrelated
 commits in that tap conservatively restart the timer.
 
 All non-local metadata fields participate in this fingerprint. Homebrew schema
-changes or informational metadata edits can therefore restart observation clocks.
+changes or informational metadata edits restart the local clock; for official taps the publication date still applies.
 
 A changed candidate restarts its clock, including a return to a previously observed
 version. Unknown tap identity, missing checksums, HEAD installs, and checksum-free
