@@ -33,9 +33,6 @@ brew update && ./brew-cooldown upgrade    # apply eligible upgrades
 Optionally `pipx install .` to put `brew-cooldown` on your PATH. In update scripts,
 replace `brew upgrade` with `brew update && brew-cooldown upgrade`.
 
-**Early-stage:** previews checked on macOS with Homebrew 6.0.22–7.0.15; actual
-upgrades through the tool are not yet tested end to end.
-
 Tests:
 
 ```sh
