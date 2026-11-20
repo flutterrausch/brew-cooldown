@@ -671,8 +671,7 @@ good to know:
 
 State: $XDG_STATE_HOME/brew-cooldown/state.json (default
 ~/.local/state/brew-cooldown/state.json); deleting it restarts local clocks.
-Exit status: 0 normal (including deferrals), 1 errors, 2 invalid arguments.
-Details: docs/behaviour.md"""
+Exit status: 0 normal (including deferrals), 1 errors, 2 invalid arguments."""
 
 
 def main(argv=None):

@@ -32,7 +32,7 @@ replace `brew upgrade` with `brew update && brew-cooldown upgrade`.
 
 **Early-stage:** checked on macOS with Homebrew 6.0.22–7.0.15.
 
-See [behaviour and limitations](docs/behaviour.md) for the full rules. Tests:
+Tests:
 
 ```sh
 python3 -m unittest discover -s tests -v
