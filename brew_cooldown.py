@@ -615,16 +615,69 @@ def positive_days(value):
     return days
 
 
+HELP_DESCRIPTION = """\
+Give new Homebrew updates time to settle before installing them.
+
+A compromised release can reach your machine before anyone spots it; waiting
+gives maintainers and researchers time to detect and withdraw it. A candidate
+upgrades once it is DAYS old, counted from the earlier of
+  - its publication in homebrew/core or homebrew/cask (commit date of the
+    current recipe, from GitHub; looked up once and cached), and
+  - the first time this tool saw it locally (the only clock for third-party taps).
+A changed candidate starts again. Formulae, casks, and third-party taps are
+supported; every dependency must pass too. Nothing is installed without
+'upgrade'."""
+
+HELP_EPILOG = """\
+examples:
+  brew update && brew-cooldown            preview; installs nothing
+  brew update && brew-cooldown upgrade    apply eligible upgrades
+  brew-cooldown upgrade --days 14         wait longer
+  brew-cooldown upgrade --only node@24    one installed package (repeatable)
+  brew-cooldown upgrade --exclude asc     leave a package alone (repeatable)
+  brew-cooldown --verbose                 every dependency blocker
+
+In an update script, use 'brew update && brew-cooldown upgrade' instead of
+'brew upgrade'; a plain 'brew upgrade' afterwards bypasses the gate.
+
+good to know:
+  - Each run warns about high/critical advisories with released fixes
+    ('brew vulns'). Warnings never bypass the cooldown; casks are not scanned.
+    Review urgent security fixes yourself and upgrade them with 'brew upgrade
+    <name>' if warranted.
+  - Dependencies extend the wait. pkgconf is always checked because Homebrew
+    may repair it after any upgrade. Frequent releases can keep a package waiting.
+  - Pinned packages are never selected and never unpinned. Exclusions also
+    block parents that depend on them. Unknown, checksum-free, 'latest', HEAD,
+    and disabled candidates are deferred.
+  - Before upgrading, full recipes (and cask archives) are inspected for
+    unverifiable resources and hidden dependencies; preview does not download.
+  - Publication lookups use GITHUB_TOKEN, HOMEBREW_GITHUB_API_TOKEN, or
+    'gh auth token' if available (else 60 requests/hour). Failures fall back to
+    the local clock.
+  - Not covered: Homebrew itself, recipe/installer code, app self-updaters.
+    Avoid concurrent Homebrew commands. A 7-day wait is a practical default,
+    not a guarantee, and it also delays security fixes.
+
+State: $XDG_STATE_HOME/brew-cooldown/state.json (default
+~/.local/state/brew-cooldown/state.json); deleting it restarts local clocks.
+Exit status: 0 normal (including deferrals), 1 errors, 2 invalid arguments.
+Details: docs/behaviour.md"""
+
+
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("preview", "upgrade"), nargs="?", default="preview")
-    parser.add_argument("--days", type=positive_days, default=7)
+    parser = argparse.ArgumentParser(prog="brew-cooldown", description=HELP_DESCRIPTION, epilog=HELP_EPILOG,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("command", choices=("preview", "upgrade"), nargs="?", default="preview",
+                        help="preview (default) reports only; upgrade installs eligible upgrades")
+    parser.add_argument("--days", type=positive_days, default=7, help="cooldown in days (default: 7)")
     parser.add_argument("--only", action="append", default=[], metavar="NAME", help="select installed package (repeatable)")
     parser.add_argument("--exclude", action="append", default=[], metavar="NAME", help="exclude package, including as dependency")
     parser.add_argument("--verbose", action="store_true", help="show every dependency blocker and unchecked formula")
     parser.add_argument("--local-only", action="store_true",
                         help="ignore official publication dates; count only from local first sighting")
-    parser.add_argument("--state", type=Path, default=Path(os.environ.get("XDG_STATE_HOME", str(Path.home() / ".local/state"))) / "brew-cooldown/state.json")
+    parser.add_argument("--state", type=Path, metavar="PATH", help="state file (default: see below)",
+                        default=Path(os.environ.get("XDG_STATE_HOME", str(Path.home() / ".local/state"))) / "brew-cooldown/state.json")
     args = parser.parse_args(argv)
     try:
         brew = Brew()
