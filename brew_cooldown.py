@@ -200,12 +200,18 @@ def state_file(path):
 
 
 class Brew:
+    """Runs brew. check_environment, source_deps, cask_archive_deps and upgrade_name use
+    Homebrew's internal Ruby API (checked on Homebrew 6.0.22 to 7.0.15); recheck them on
+    Homebrew upgrades. Their errors defer upgrades instead of bypassing checks."""
+
     def __init__(self):
         self.env = dict(os.environ)
         self.env.pop("HOMEBREW_FORCE_API_AUTO_UPDATE", None)
         self.env.update({
             "HOMEBREW_NO_AUTO_UPDATE": "1",
             "HOMEBREW_NO_INSTALL_CLEANUP": "1",
+            # Dependent upgrades would skip their cooldown; the price is that an
+            # ABI-changing library upgrade can leave dependents needing a later repair.
             "HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK": "1",
             "HOMEBREW_NO_ENV_HINTS": "1",
         })
@@ -655,9 +661,13 @@ good to know:
   - Publication lookups use GITHUB_TOKEN, HOMEBREW_GITHUB_API_TOKEN, or
     'gh auth token' if available (else 60 requests/hour). Failures fall back to
     the local clock.
+  - Dependents are not upgraded or repaired automatically (that would skip
+    their cooldown); after a library upgrade, some may need a later upgrade.
+  - Homebrew leaves auto-updating casks out of its outdated list; their own
+    updaters are not gated.
   - Not covered: Homebrew itself, recipe/installer code, app self-updaters.
-    Avoid concurrent Homebrew commands. A 7-day wait is a practical default,
-    not a guarantee, and it also delays security fixes.
+    Avoid concurrent Homebrew commands. The wait is a practical default, not
+    a guarantee, and it also delays security fixes.
 
 State: $XDG_STATE_HOME/brew-cooldown/state.json (default
 ~/.local/state/brew-cooldown/state.json); deleting it restarts local clocks.
@@ -739,6 +749,8 @@ def main(argv=None):
                         if blockers:
                             planner.report_defer(key, closure, args.verbose)
                             continue
+                        # Homebrew cannot execute a fixed plan atomically: a concurrent brew
+                        # command between this check and the upgrade is not detected.
                         planner.verify(closure)
                         print(f"UPGRADE {display_name(key[1])}", flush=True)
                         brew.upgrade(*key)
