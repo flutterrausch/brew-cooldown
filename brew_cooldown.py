@@ -679,7 +679,8 @@ def main(argv=None):
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("command", choices=("preview", "upgrade"), nargs="?", default="preview",
                         help="preview (default) reports only; upgrade installs eligible upgrades")
-    parser.add_argument("--days", type=positive_days, default=7, help="cooldown in days (default: 7)")
+    parser.add_argument("--days", type=positive_days, default=3,
+                        help="cooldown in days (default: 3; malicious releases are usually pulled within hours to 2 days)")
     parser.add_argument("--only", action="append", default=[], metavar="NAME", help="select installed package (repeatable)")
     parser.add_argument("--exclude", action="append", default=[], metavar="NAME", help="exclude package, including as dependency")
     parser.add_argument("--verbose", action="store_true", help="show every dependency blocker and unchecked formula")
