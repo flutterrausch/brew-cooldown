@@ -14,7 +14,7 @@ class SourceRecipeTests(unittest.TestCase):
     def inspect(self, body):
         brew = Brew()
         run = brew.run
-        with patch.object(brew, "run", return_value='BREW_COOLDOWN_SOURCE=[]') as capture:
+        with patch.object(brew, "run", return_value='BREW_COOLDOWN_SOURCE={"homebrew/core/cooldownfixture":[]}') as capture:
             brew.source_deps("homebrew/core/cooldownfixture")
         script = capture.call_args.args[2]
         recipe = '''class Cooldownfixture < Formula
@@ -25,9 +25,9 @@ end
 ''' % ("a" * 64, body)
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "cooldownfixture.rb"
-            loader = 'f = Formulary.from_contents("cooldownfixture", Pathname.new(%s), %s)' % (
+            loader = '  f = Formulary.from_contents("cooldownfixture", Pathname.new(%s), %s)' % (
                 json.dumps(str(path)), json.dumps(recipe))
-            script = "\n".join(loader if line.startswith("f = Formulary.factory(") else line
+            script = "\n".join(loader if line.strip().startswith("f = Formulary.factory(") else line
                                for line in script.splitlines())
             return run("ruby", "-e", script)
 

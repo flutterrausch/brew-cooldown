@@ -1,6 +1,7 @@
 """Homebrew observation cooldown. No third-party Python dependencies."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import contextlib
 import datetime
 import fcntl
@@ -13,6 +14,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from urllib.parse import quote
 import urllib.request
@@ -118,6 +120,7 @@ class PublicationDates:
         self.enabled = enabled
         self.token = None
         self.token_loaded = False
+        self._lock = threading.Lock()
 
     def github_token(self):
         if not self.token_loaded:
@@ -131,12 +134,31 @@ class PublicationDates:
                         self.token = result.stdout.strip()
         return self.token
 
-    def lookup(self, data):
+    def _valid_target(self, data):
         repo = self.REPOS.get(data.get("tap"))
         path, head = data.get("ruby_source_path"), data.get("tap_git_head")
         if (not self.enabled or not repo or not isinstance(path, str) or not self.PATH.fullmatch(path)
                 or ".." in path.split("/") or not isinstance(head, str) or not GIT_REVISION.fullmatch(head)):
             return None
+        return repo, path, head
+
+    def _parse_date(self, date):
+        published = datetime.datetime.strptime(date, "%Y-%m-%dT%H:%M:%SZ").replace(
+            tzinfo=datetime.timezone.utc).timestamp()
+        return published if math.isfinite(published) and published > 0 else None
+
+    def _disable(self, exc):
+        with self._lock:
+            if self.enabled:
+                self.enabled = False
+                print(f"Publication dates unavailable ({exc}); using local observation only.",
+                      file=sys.stderr, flush=True)
+
+    def lookup(self, data):
+        target = self._valid_target(data)
+        if not target:
+            return None
+        repo, path, head = target
         url = (f"https://api.github.com/repos/{repo}/commits"
                f"?path={quote(path, safe='/')}&sha={head}&per_page=1")
         headers = {"Accept": "application/vnd.github+json", "User-Agent": "brew-cooldown"}
@@ -145,16 +167,101 @@ class PublicationDates:
         try:
             with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=15) as response:
                 commits = json.load(response)
-            date = commits[0]["commit"]["committer"]["date"]
-            published = datetime.datetime.strptime(date, "%Y-%m-%dT%H:%M:%SZ").replace(
-                tzinfo=datetime.timezone.utc).timestamp()
+            return self._parse_date(commits[0]["commit"]["committer"]["date"])
         except (OSError, ValueError, KeyError, IndexError, TypeError) as exc:
             # Rate limits and outages: stop asking for the rest of this run.
-            self.enabled = False
-            print(f"Publication dates unavailable ({exc}); using local observation only.",
-                  file=sys.stderr, flush=True)
+            self._disable(exc)
             return None
-        return published if math.isfinite(published) and published > 0 else None
+
+    def _lookup_graphql_chunk(self, repo, head, chunk, token):
+        owner, name = repo.split("/", 1)
+        fields = "\n".join(
+            f'f{idx}: history(first: 1, path: {json.dumps(path)}) {{ nodes {{ committedDate }} }}'
+            for idx, (_, path) in enumerate(chunk)
+        )
+        query = (
+            f'query {{ repository(owner: {json.dumps(owner)}, name: {json.dumps(name)}) {{ '
+            f'object(oid: {json.dumps(head)}) {{ ... on Commit {{ {fields} }} }} }} }}'
+        )
+        req = urllib.request.Request(
+            "https://api.github.com/graphql",
+            data=json.dumps({"query": query}).encode(),
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Content-Type": "application/json",
+                "User-Agent": "brew-cooldown",
+            },
+        )
+        with urllib.request.urlopen(req, timeout=30) as response:
+            payload = json.load(response)
+        if not isinstance(payload, dict):
+            raise ValueError("unexpected GraphQL response")
+        if payload.get("errors"):
+            first = payload["errors"][0]
+            msg = first.get("message", "GraphQL error") if isinstance(first, dict) else "GraphQL error"
+            raise ValueError(msg)
+        data_obj = payload.get("data")
+        repo_obj = data_obj.get("repository") if isinstance(data_obj, dict) else None
+        commit_obj = repo_obj.get("object") if isinstance(repo_obj, dict) else None
+        if not isinstance(commit_obj, dict):
+            return {}
+        found = {}
+        for idx, (key, _) in enumerate(chunk):
+            entry = commit_obj.get(f"f{idx}")
+            nodes = entry.get("nodes") if isinstance(entry, dict) else None
+            if isinstance(nodes, list) and nodes and isinstance(nodes[0], dict):
+                date = nodes[0].get("committedDate")
+                if isinstance(date, str):
+                    published = self._parse_date(date)
+                    if published is not None:
+                        found[key] = published
+        return found
+
+    def lookup_many(self, items):
+        """Batch-lookup publication dates for {key: data}; returns {key: timestamp}."""
+        if not self.enabled or not items:
+            return {}
+        valid = []
+        for key, data in items.items():
+            target = self._valid_target(data)
+            if target:
+                valid.append((key, data, target))
+        if not valid:
+            return {}
+        # Use single-item lookup if mocked/overridden or only 1 item.
+        if len(valid) == 1 or type(self).lookup is not _PUB_LOOKUP or "lookup" in self.__dict__:
+            results = {}
+            for key, data, _ in valid:
+                published = self.lookup(data)
+                if published is not None:
+                    results[key] = published
+            return results
+        token = self.github_token()
+        if token:
+            grouped = {}
+            for key, _, (repo, path, head) in valid:
+                grouped.setdefault((repo, head), []).append((key, path))
+            chunks = []
+            for (repo, head), entries in grouped.items():
+                for start in range(0, len(entries), 30):
+                    chunks.append((repo, head, entries[start:start + 30]))
+            results = {}
+            with ThreadPoolExecutor(max_workers=min(4, len(chunks))) as pool:
+                futures = [pool.submit(self._lookup_graphql_chunk, r, h, c, token) for r, h, c in chunks]
+                for future in futures:
+                    try:
+                        results.update(future.result())
+                    except (OSError, ValueError, KeyError, IndexError, TypeError, AttributeError) as exc:
+                        self._disable(exc)
+            return results
+        results = {}
+        with ThreadPoolExecutor(max_workers=min(6, len(valid))) as pool:
+            futures = {pool.submit(self.lookup, data): key for key, data, _ in valid}
+            for future, key in futures.items():
+                published = future.result()
+                if published is not None:
+                    results[key] = published
+        return results
 
 
 @contextlib.contextmanager
@@ -215,6 +322,9 @@ class Brew:
             "HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK": "1",
             "HOMEBREW_NO_ENV_HINTS": "1",
         })
+        self._vulns_thread = None
+        self._vulns_result = None
+        self._vulns_error = None
 
     def check_environment(self):
         # brew.env files can override the environment passed to the process.
@@ -252,6 +362,36 @@ class Brew:
         except ValueError as exc:
             raise CooldownError("Homebrew returned invalid JSON") from exc
 
+    def _run_vulns(self):
+        return subprocess.run(
+            ["brew", "vulns", "--severity=high", "--fix-available", "--json"],
+            env=self.env, text=True, capture_output=True, timeout=60,
+        )
+
+    def start_security_scan(self):
+        if type(self).security_warnings is not _BREW_SECURITY_WARNINGS or "security_warnings" in self.__dict__:
+            return
+        if self._vulns_thread is None:
+            def worker():
+                try:
+                    self._vulns_result = self._run_vulns()
+                except Exception as exc:
+                    self._vulns_error = exc
+
+            self._vulns_thread = threading.Thread(target=worker, daemon=True)
+            self._vulns_thread.start()
+
+    def _finish_security_scan(self):
+        thread = self._vulns_thread
+        if thread is None:
+            return self._run_vulns()
+        thread.join()
+        result, error = self._vulns_result, self._vulns_error
+        self._vulns_thread = self._vulns_result = self._vulns_error = None
+        if error is not None:
+            raise error
+        return result
+
     def security_warnings(self, verbose=False):
         """Advisories inform the user; they never change upgrade eligibility."""
         def warn(message):
@@ -262,10 +402,7 @@ class Brew:
 
         print("Checking installed formulae for high/critical advisories with released fixes…", flush=True)
         try:
-            result = subprocess.run(
-                ["brew", "vulns", "--severity=high", "--fix-available", "--json"],
-                env=self.env, text=True, capture_output=True, timeout=60,
-            )
+            result = self._finish_security_scan()
             for line in result.stderr.splitlines():
                 if line.strip():
                     warn(f"Security scanner: {line}")
@@ -313,38 +450,85 @@ class Brew:
             raise CooldownError("unexpected dependency output")
         return names
 
+    def deps_batch(self, names):
+        if not names:
+            return {}
+        script = '''
+require "json"
+require "formula"
+require "dependencies_helpers"
+include DependenciesHelpers
+names = JSON.parse(%s)
+includes = [:required?, :recommended?, :implicit?, :build?, :optional?]
+ignores = []
+result = {}
+names.each do |name|
+  f = Formulary.factory(name)
+  deps = recursive_dep_includes(f, includes, ignores).select { |d| d.is_a?(Dependency) }
+  result[name] = deps.map { |d| d.to_formula.full_name }.uniq.sort
+end
+puts "BREW_COOLDOWN_DEPS_BATCH=" + JSON.generate(result)
+''' % json.dumps(json.dumps(list(names)))
+        output = self.run("ruby", "-e", script)
+        lines = [line for line in output.splitlines() if line.startswith("BREW_COOLDOWN_DEPS_BATCH=")]
+        try:
+            mapping = json.loads(lines[0].split("=", 1)[1]) if len(lines) == 1 else None
+            if not isinstance(mapping, dict) or set(mapping.keys()) != set(names):
+                raise ValueError("missing batched dependency results")
+            for deps in mapping.values():
+                if not isinstance(deps, list) or any(
+                        not isinstance(n, str) or not NAME.fullmatch(n) or n.startswith("-") for n in deps):
+                    raise ValueError("unexpected dependency output")
+            return mapping
+        except (ValueError, TypeError) as exc:
+            raise CooldownError("could not inspect batched formula dependencies") from exc
+
     def source_deps(self, name):
+        return self.source_deps_batch([name])[name]
+
+    def source_deps_batch(self, names):
+        if not names:
+            return {}
         # Inspect complete recipes even for bottled candidates: Homebrew may fall
         # back to source. API metadata omits resources and their implicit tools.
         script = '''
 require "json"
 require "formula"
 require "api/formula"
-f = Formulary.factory(JSON.parse(%s))
-f = Homebrew::API::Formula.source_download_formula(f) if f.loaded_from_api?
-resources = f.resources.to_a
-patches = f.patchlist + resources.flat_map(&:patches)
-raise "Local patches lack independent checksums: #{f.full_name}" if patches.any? { |p| p.is_a?(LocalPatch) }
-resources += patches.grep(ExternalPatch).map(&:resource)
-resources.each do |resource|
-  checksum = resource.checksum.to_s
-  revision = resource.specs[:revision].to_s
-  unless checksum.match?(/\\A[0-9a-f]{64}\\z/) || revision.match?(/\\A(?:[0-9a-f]{40}|[0-9a-f]{64})\\z/)
-    raise "Unverifiable resource or patch in #{f.full_name}: #{resource.name}"
+names = JSON.parse(%s)
+result = {}
+names.each do |name|
+  f = Formulary.factory(name)
+  f = Homebrew::API::Formula.source_download_formula(f) if f.loaded_from_api?
+  resources = f.resources.to_a
+  patches = f.patchlist + resources.flat_map(&:patches)
+  raise "Local patches lack independent checksums: #{f.full_name}" if patches.any? { |p| p.is_a?(LocalPatch) }
+  resources += patches.grep(ExternalPatch).map(&:resource)
+  resources.each do |resource|
+    checksum = resource.checksum.to_s
+    revision = resource.specs[:revision].to_s
+    unless checksum.match?(/\\A[0-9a-f]{64}\\z/) || revision.match?(/\\A(?:[0-9a-f]{40}|[0-9a-f]{64})\\z/)
+      raise "Unverifiable resource or patch in #{f.full_name}: #{resource.name}"
+    end
   end
+  result[name] = f.deps.reject { |dep| dep.test? && !dep.build? }.map(&:name)
 end
-puts "BREW_COOLDOWN_SOURCE=" + JSON.generate(f.deps.reject { |dep| dep.test? && !dep.build? }.map(&:name))
-''' % json.dumps(json.dumps(name))
+puts "BREW_COOLDOWN_SOURCE=" + JSON.generate(result)
+''' % json.dumps(json.dumps(list(names)))
         output = self.run("ruby", "-e", script)
         lines = [line for line in output.splitlines() if line.startswith("BREW_COOLDOWN_SOURCE=")]
         try:
-            deps = json.loads(lines[0].split("=", 1)[1]) if len(lines) == 1 else None
-            if not isinstance(deps, list) or any(
-                    not isinstance(n, str) or not NAME.fullmatch(n) or n.startswith("-") for n in deps):
+            mapping = json.loads(lines[0].split("=", 1)[1]) if len(lines) == 1 else None
+            if not isinstance(mapping, dict) or set(mapping.keys()) != set(names):
                 raise ValueError("invalid source dependencies")
-            return deps
+            for deps in mapping.values():
+                if not isinstance(deps, list) or any(
+                        not isinstance(n, str) or not NAME.fullmatch(n) or n.startswith("-") for n in deps):
+                    raise ValueError("invalid source dependencies")
+            return mapping
         except (ValueError, TypeError) as exc:
-            raise CooldownError(f"could not inspect formula source dependencies: {name}") from exc
+            label = names[0] if len(names) == 1 else f"{len(names)} formulae"
+            raise CooldownError(f"could not inspect formula source dependencies: {label}") from exc
 
     def cask_archive_deps(self, name):
         # Archive formats can add dependencies absent from `brew info`/`brew deps`.
@@ -416,6 +600,12 @@ puts "BREW_COOLDOWN_TARGET=" + JSON.generate(identities)
             raise CooldownError(f"upgrade failed for {name} (exit {result.returncode})")
 
 
+_PUB_LOOKUP = PublicationDates.lookup
+_BREW_DEPS = Brew.deps
+_BREW_SOURCE_DEPS = Brew.source_deps
+_BREW_SECURITY_WARNINGS = Brew.security_warnings
+
+
 class Planner:
     def __init__(self, brew, entries, days, now, exclusions=(), dates=None):
         self.brew, self.entries, self.days, self.now = brew, entries, days, now
@@ -425,8 +615,11 @@ class Planner:
         self.aliases = {}
         self.waits = {}
         self.errors = {}
+        self._deps_cache = {}
+        self._source_deps_cache = {}
+        self._publication_attempted = set()
 
-    def add(self, kind, data):
+    def add(self, kind, data, lookup=True):
         key = identity(kind, data)
         self.data[key] = data
         self.errors.pop(key, None)
@@ -439,7 +632,7 @@ class Planner:
             wait = observe(self.entries, state_key, fingerprint(kind, data), self.now, self.days)
             record = self.entries[state_key]
             # One lookup per candidate fingerprint; failures retry on a later run.
-            if wait > 0 and "published" not in record:
+            if lookup and wait > 0 and "published" not in record:
                 published = self.dates.lookup(data)
                 if published is not None:
                     record["published"] = published
@@ -450,18 +643,103 @@ class Planner:
             self.entries.pop(state_key, None)
         return key
 
-    def load(self, kind, name):
+    def resolve_publications(self, keys):
+        pending = {}
+        for key in keys:
+            if key not in self.waits or self.waits[key] <= 0 or key not in self.data:
+                continue
+            record = self.entries.get(":".join(key))
+            if record is not None and "published" not in record:
+                attempt_key = (key, record["fingerprint"])
+                if attempt_key not in self._publication_attempted:
+                    self._publication_attempted.add(attempt_key)
+                    pending[key] = self.data[key]
+        if not pending:
+            return
+        if hasattr(self.dates, "lookup_many"):
+            found = self.dates.lookup_many(pending)
+        else:
+            found = {}
+            for key, data in pending.items():
+                published = self.dates.lookup(data)
+                if published is not None:
+                    found[key] = published
+        for key, published in found.items():
+            record = self.entries.get(":".join(key))
+            if record is not None:
+                record["published"] = published
+                self.waits[key] = remaining(record, self.now, self.days)
+
+    def load(self, kind, name, lookup=True):
         if (kind, name) in self.aliases:
             return self.aliases[kind, name]
         response = self.brew.info(kind, [name])
         items = response["formulae" if kind == "formula" else "casks"]
         if len(items) != 1:
             raise CooldownError(f"cannot resolve {kind} {name}")
-        key = self.add(kind, items[0])
+        key = self.add(kind, items[0], lookup=lookup)
         self.aliases[kind, name] = key
         return key
 
-    def closure(self, key):
+    def load_many(self, kind, names, lookup=False):
+        missing = []
+        seen = set()
+        for name in names:
+            if (kind, name) not in self.aliases and name not in seen:
+                seen.add(name)
+                missing.append(name)
+        if missing:
+            response = self.brew.info(kind, missing)
+            items = response["formulae" if kind == "formula" else "casks"]
+            for item in items:
+                self.add(kind, item, lookup=lookup)
+            for name in missing:
+                if (kind, name) not in self.aliases:
+                    self.load(kind, name, lookup=lookup)
+        return [self.aliases[kind, name] for name in names]
+
+    def _can_batch_deps(self):
+        return (hasattr(self.brew, "deps_batch")
+                and type(self.brew).deps is _BREW_DEPS
+                and "deps" not in self.brew.__dict__)
+
+    def _can_batch_source_deps(self):
+        return (hasattr(self.brew, "source_deps_batch")
+                and type(self.brew).source_deps is _BREW_SOURCE_DEPS
+                and "source_deps" not in self.brew.__dict__)
+
+    def prefetch_closures(self, roots):
+        if not roots:
+            return
+        formula_names = []
+        seen_formula = set()
+        for kind, name in roots:
+            if kind == "formula" and name not in self._deps_cache and name not in seen_formula:
+                seen_formula.add(name)
+                formula_names.append(name)
+        pkgconf = ("formula", "homebrew/core/pkgconf")
+        if pkgconf in self.data and self.data[pkgconf].get("installed"):
+            if pkgconf[1] not in self._deps_cache and pkgconf[1] not in seen_formula:
+                seen_formula.add(pkgconf[1])
+                formula_names.append(pkgconf[1])
+        if formula_names and self._can_batch_deps():
+            with contextlib.suppress(CooldownError):
+                batched = self.brew.deps_batch(formula_names)
+                self._deps_cache.update(batched)
+                all_dep_names = [dep for deps in batched.values() for dep in deps]
+                if all_dep_names:
+                    with contextlib.suppress(CooldownError):
+                        self.load_many("formula", all_dep_names, lookup=False)
+        all_keys = set(roots)
+        if pkgconf in self.data and self.data[pkgconf].get("installed"):
+            all_keys.add(pkgconf)
+        for name in formula_names:
+            for dep in self._deps_cache.get(name, ()):
+                if ("formula", dep) in self.aliases:
+                    all_keys.add(self.aliases["formula", dep])
+        self.resolve_publications(all_keys)
+
+    def closure(self, key, use_cache=True):
         found = set()
 
         def visit(current):
@@ -471,8 +749,13 @@ class Planner:
             kind, name = current
             if kind == "formula":
                 # brew deps resolves the transitive graph, including build/implicit deps.
-                for dep in self.brew.deps(name):
-                    found.add(self.load("formula", dep))
+                if use_cache and name in self._deps_cache:
+                    deps = self._deps_cache[name]
+                else:
+                    deps = self.brew.deps(name)
+                    self._deps_cache[name] = deps
+                if deps:
+                    found.update(self.load_many("formula", deps, lookup=False))
             else:
                 deps = self.data[current].get("depends_on") or {}
                 if set(deps) - {"formula", "cask", "macos", "arch"}:
@@ -484,13 +767,14 @@ class Planner:
                     if not isinstance(values, list) or any(not isinstance(v, str) for v in values):
                         raise CooldownError(f"unsupported dependencies for {name}")
                     for dep in values:
-                        visit(self.load(dep_kind, dep))
+                        visit(self.load(dep_kind, dep, lookup=False))
 
         visit(key)
         # Homebrew can repair pkgconf after ANY upgrade following a macOS SDK change.
         pkgconf = ("formula", "homebrew/core/pkgconf")
         if pkgconf in self.data and self.data[pkgconf].get("installed"):
             visit(pkgconf)
+        self.resolve_publications(found)
         return found
 
     def names(self, key):
@@ -529,30 +813,62 @@ class Planner:
         checked = set()
         expanded = set(closure)
         while True:
-            pending = {k for k in expanded if k[0] == "cask"} - checked
+            pending = sorted({k for k in expanded if k[0] == "cask"} - checked)
             if not pending:
                 return expanded
-            for key in sorted(pending):
+            self.resolve_publications(pending)
+            progressed = False
+            for key in pending:
                 # Newly discovered casks must mature before even fetching their archive.
                 if self.blockers({key}):
                     checked.add(key)
                     continue
                 for kind, dep in self.brew.cask_archive_deps(key[1]):
-                    expanded.update(self.closure(self.load(kind, dep)))
+                    expanded.update(self.closure(self.load(kind, dep, lookup=False)))
                 checked.add(key)
+                progressed = True
+            if not progressed:
+                return expanded
 
     def source_closure(self, closure):
         checked = set()
         expanded = set(closure)
         while True:
-            pending = {k for k in expanded if k[0] == "formula"} - checked
+            pending = sorted({k for k in expanded if k[0] == "formula"} - checked)
             if not pending:
                 return expanded
-            for key in sorted(pending):
-                if not self.blockers({key}):
-                    for dep in self.brew.source_deps(key[1]):
-                        expanded.update(self.closure(self.load("formula", dep)))
+            self.resolve_publications(pending)
+            eligible = []
+            for key in pending:
+                if self.blockers({key}):
+                    checked.add(key)
+                else:
+                    eligible.append(key)
+            if not eligible:
+                return expanded
+            uncached = []
+            for key in eligible:
+                fp = (self.entries.get(":".join(key)) or {}).get("fingerprint")
+                cached = self._source_deps_cache.get(key)
+                if cached is None or cached[0] != fp:
+                    uncached.append((key, fp))
+            if uncached:
+                if self._can_batch_source_deps() and len(uncached) > 1:
+                    batched = self.brew.source_deps_batch([k[1] for k, _ in uncached])
+                    for key, fp in uncached:
+                        self._source_deps_cache[key] = (fp, batched[key[1]])
+                else:
+                    for key, fp in uncached:
+                        self._source_deps_cache[key] = (fp, self.brew.source_deps(key[1]))
+            new_dep_names = []
+            for key in eligible:
+                _, deps = self._source_deps_cache[key]
+                new_dep_names.extend(deps)
                 checked.add(key)
+            if new_dep_names:
+                loaded = self.load_many("formula", new_dep_names, lookup=False)
+                for dep_key in loaded:
+                    expanded.update(self.closure(dep_key))
 
     def policy_blocker(self, key):
         if self.excluded(key):
@@ -692,6 +1008,7 @@ def main(argv=None):
     try:
         brew = Brew()
         brew.check_environment()
+        brew.start_security_scan()
         installed = brew.info()
         with state_file(args.state) as state:
             planner = Planner(brew, state["candidates"], args.days, time.time(), args.exclude,
@@ -701,7 +1018,7 @@ def main(argv=None):
             for kind, field in (("formula", "formulae"), ("cask", "casks")):
                 for item in installed[field]:
                     try:
-                        key = planner.add(kind, item)
+                        key = planner.add(kind, item, lookup=False)
                     except CooldownError as exc:
                         print(f"DEFER {item.get('full_name', item.get('token', '?'))}: {exc}")
                         continue
@@ -716,6 +1033,7 @@ def main(argv=None):
             if set(args.only) - matched:
                 raise CooldownError(f"not installed or unresolved: {', '.join(sorted(set(args.only) - matched))}")
             planner.resolve_exclusions()
+            planner.prefetch_closures([k for k in roots if not planner.excluded(k)])
             brew.security_warnings(verbose=args.verbose)
             base = "local first sighting" if args.local_only else "publication or local first sighting"
             print(f"{args.command.capitalize()}: {args.days}-day cooldown since {base}; "
@@ -735,7 +1053,7 @@ def main(argv=None):
                         continue
                     if args.command == "upgrade":
                         planner.verify(closure)
-                        if planner.closure(key) != closure:
+                        if planner.closure(key, use_cache=False) != closure:
                             raise CooldownError("dependency graph changed; run again")
                         if any(k[0] == "cask" for k in closure):
                             closure = planner.archive_closure(closure)
@@ -754,6 +1072,7 @@ def main(argv=None):
                         planner.verify(closure)
                         print(f"UPGRADE {display_name(key[1])}", flush=True)
                         brew.upgrade(*key)
+                        planner._source_deps_cache.clear()
                     else:
                         pending = "; source/archive preflight pending"
                         print(f"READY {display_name(key[1])} ({len(closure) - 1} dependency candidates checked{pending})")

@@ -561,6 +561,73 @@ class PublicationTests(unittest.TestCase):
             with self.assertRaises(CooldownError), state_file(path):
                 pass
 
+    def test_lookup_many_batches_graphql_with_token(self):
+        dates = PublicationDates()
+        dates.token_loaded = True
+        dates.token = "tok"
+        a = official(name="alpha", full_name="alpha", ruby_source_path="Formula/a/alpha.rb")
+        b = official(name="beta", full_name="beta", ruby_source_path="Formula/b/beta.rb")
+        payload = {"data": {"repository": {"object": {
+            "f0": {"nodes": [{"committedDate": "2026-11-18T23:58:33Z"}]},
+            "f1": {"nodes": [{"committedDate": "2026-11-19T23:58:33Z"}]},
+        }}}}
+        with self.response(payload) as urlopen:
+            res = dates.lookup_many({("formula", "homebrew/core/alpha"): a, ("formula", "homebrew/core/beta"): b})
+        self.assertEqual(urlopen.call_count, 1)
+        self.assertEqual(urlopen.call_args[0][0].full_url, "https://api.github.com/graphql")
+        self.assertEqual(res[("formula", "homebrew/core/alpha")], 1795046313)
+        self.assertEqual(res[("formula", "homebrew/core/beta")], 1795046313 + DAY)
+
+    def test_source_closure_caches_shared_dependency_across_roots(self):
+        shared = formula("shared")
+        brew = FakeBrew([shared])
+        entries = {}
+        Planner(brew, entries, 7, 100).add("formula", shared)
+        planner = Planner(brew, entries, 7, 100 + 8 * DAY)
+        shared_key = planner.add("formula", shared)
+        with patch.object(brew, "source_deps", return_value=[], create=True) as src:
+            planner.source_closure({shared_key})
+            planner.source_closure({shared_key})
+        src.assert_called_once_with("homebrew/core/shared")
+
+    def test_lookup_many_handles_malformed_graphql_nodes(self):
+        dates = PublicationDates()
+        dates.token_loaded = True
+        dates.token = "tok"
+        a = official(name="alpha", full_name="alpha", ruby_source_path="Formula/a/alpha.rb")
+        b = official(name="beta", full_name="beta", ruby_source_path="Formula/b/beta.rb")
+        payload = {"data": {"repository": {"object": {"f0": {"nodes": [None]}, "f1": None}}}}
+        with self.response(payload):
+            res = dates.lookup_many({("formula", "homebrew/core/alpha"): a, ("formula", "homebrew/core/beta"): b})
+        self.assertEqual(res, {})
+
+    def test_failed_publication_lookup_is_not_retried_to_bypass_source_inspection(self):
+        parent = official(name="parent", full_name="parent")
+        child = official(name="child", full_name="child", ruby_source_path="Formula/c/child.rb")
+        brew = FakeBrew([parent, child])
+        entries = {}
+        Planner(brew, entries, 7, 100).add("formula", parent)
+        results = iter([None, 100])
+
+        class FlakyDates:
+            def lookup(self, data):
+                return next(results)
+
+        planner = Planner(brew, entries, 7, 100 + 8 * DAY, dates=FlakyDates())
+        root = planner.add("formula", parent, lookup=False)
+        inspected = []
+
+        def fake_source_deps(name):
+            inspected.append(name)
+            return ["child"] if name == "homebrew/core/parent" else []
+
+        with patch.object(brew, "source_deps", side_effect=fake_source_deps, create=True):
+            expanded = planner.source_closure({root})
+        self.assertIn(("formula", "homebrew/core/child"), expanded)
+        # Child failed its first lookup, so it must stay blocked rather than silently passing on a retry.
+        self.assertTrue(planner.blockers(expanded))
+        self.assertEqual(inspected, ["homebrew/core/parent"])
+
 
 if __name__ == "__main__":
     unittest.main()
