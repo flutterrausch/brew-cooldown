@@ -349,6 +349,12 @@ class Brew:
     def run(self, *args):
         result = subprocess.run(["brew", *args], env=self.env, text=True, capture_output=True)
         if result.returncode:
+            if args[0] == "ruby":
+                # Ruby reports "-e:LINE:in 'METHOD': MESSAGE (CLASS)" plus a backtrace.
+                lines = [line.strip() for line in result.stderr.splitlines() if line.strip()]
+                reason = next((line for line in lines if line.startswith("-e:")), "\n".join(lines))
+                reason = re.sub(r"^-e:[0-9]+:in '[^']*': ", "", reason)
+                raise CooldownError(f"recipe check failed: {reason}")
             raise CooldownError(f"brew {' '.join(args)} failed: {result.stderr.strip()}")
         if result.stderr.strip():
             print(result.stderr.strip(), file=sys.stderr)
@@ -499,10 +505,20 @@ names = JSON.parse(%s)
 result = {}
 names.each do |name|
   f = Formulary.factory(name)
-  f = Homebrew::API::Formula.source_download_formula(f) if f.loaded_from_api?
+  # source_download_formula verifies local patches against these API checksums,
+  # which are also part of the candidate fingerprint.
+  local_checksums = {}
+  if f.loaded_from_api?
+    local_checksums = f.local_patch_checksums if f.respond_to?(:local_patch_checksums)
+    f = Homebrew::API::Formula.source_download_formula(f)
+  end
   resources = f.resources.to_a
   patches = f.patchlist + resources.flat_map(&:patches)
-  raise "Local patches lack independent checksums: #{f.full_name}" if patches.any? { |p| p.is_a?(LocalPatch) }
+  patches.grep(LocalPatch).each do |patch|
+    unless local_checksums[patch.file.to_s].to_s.match?(/\\A[0-9a-f]{64}\\z/)
+      raise "Local patch lacks independent checksum in #{f.full_name}: #{patch.file}"
+    end
+  end
   resources += patches.grep(ExternalPatch).map(&:resource)
   resources.each do |resource|
     checksum = resource.checksum.to_s

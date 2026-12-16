@@ -43,3 +43,10 @@ end
     def test_unchecksummed_external_patch_is_rejected(self):
         with self.assertRaisesRegex(CooldownError, "Unverifiable resource"):
             self.inspect('patch do\n url "https://example.invalid/fix.patch"\nend')
+
+    def test_local_patch_without_api_checksum_is_rejected(self):
+        with self.assertRaisesRegex(CooldownError, "Local patch lacks independent checksum"):
+            self.inspect('patch do\n file "Patches/cooldownfixture/fix.diff"\nend')
+
+    def test_local_patch_with_api_checksum_is_accepted(self):
+        self.assertIn("pkgconf", Brew().source_deps("homebrew/core/glib"))
