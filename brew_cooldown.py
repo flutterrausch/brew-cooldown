@@ -317,8 +317,8 @@ class Brew:
         self.env.update({
             "HOMEBREW_NO_AUTO_UPDATE": "1",
             "HOMEBREW_NO_INSTALL_CLEANUP": "1",
-            # Dependent upgrades would skip their cooldown; the price is that an
-            # ABI-changing library upgrade can leave dependents needing a later repair.
+            # Dependent upgrades would skip their cooldown. Planner.hold_back keeps
+            # libraries waiting for their dependents instead.
             "HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK": "1",
             "HOMEBREW_NO_ENV_HINTS": "1",
         })
@@ -904,6 +904,57 @@ class Planner:
                 reasons.append(f"{key[1]}: {self.waits[key] / DAY:.1f}d remaining")
         return reasons
 
+    def linked_libraries(self, key):
+        """Formulae the installed version of key declares as direct runtime dependencies."""
+        installed = self.data[key].get("installed") or [{}]
+        names = [dep["full_name"] for dep in installed[-1].get("runtime_dependencies") or []
+                 if dep.get("declared_directly", True)]
+        return {self.aliases["formula", name] for name in names if ("formula", name) in self.aliases}
+
+    def outdated_upgrades(self, key):
+        """Installed outdated formulae that upgrading key replaces: itself and its runtime dependencies."""
+        found, pending = set(), [key]
+        while pending:
+            current = pending.pop()
+            if current in found:
+                continue
+            found.add(current)
+            data = self.data[current]
+            names = data.get("dependencies") if current[0] == "formula" else (data.get("depends_on") or {}).get("formula")
+            pending += [self.aliases["formula", name] for name in names or () if ("formula", name) in self.aliases]
+        return {k for k in found if k[0] == "formula" and self.data[k].get("outdated")}
+
+    def hold_back(self, ready):
+        """Map ready candidates that must wait to (library, dependents) that could break.
+
+        An ABI-changing library upgrade breaks installed dependents until their rebuilt
+        bottle is installed, so it waits until every outdated dependent is ready too.
+        Dependents that are not outdated were not rebuilt and keep working.
+        """
+        dependents = {}
+        for key, data in self.data.items():
+            if key[0] == "formula" and data.get("installed") and data.get("outdated"):
+                for library in self.linked_libraries(key):
+                    dependents.setdefault(library, set()).add(key)
+        held, ready = {}, set(ready)
+        while True:
+            waiting = {}
+            for key in ready:
+                for library in sorted(self.outdated_upgrades(key)):
+                    stuck = dependents.get(library, set()) - ready
+                    if stuck:
+                        waiting[key] = library, sorted(stuck)
+                        break
+            if not waiting:
+                return held
+            held.update(waiting)
+            ready -= waiting.keys()
+
+    def report_hold(self, root, library, dependents):
+        names = ", ".join(display_name(key[1]) for key in dependents)
+        prefix = "" if library == root else f"{display_name(library[1])}: "
+        print(f"DEFER {display_name(root[1])}: {prefix}could break {names}, not upgradable yet", flush=True)
+
     def report_defer(self, root, closure, verbose=False):
         policies = [(key, self.policy_blocker(key)) for key in sorted(closure, key=lambda k: (k != root, k))]
         policies = [(key, reason) for key, reason in policies if reason]
@@ -993,8 +1044,8 @@ good to know:
   - Publication lookups use GITHUB_TOKEN, HOMEBREW_GITHUB_API_TOKEN, or
     'gh auth token' if available (else 60 requests/hour). Failures fall back to
     the local clock.
-  - Dependents are not upgraded or repaired automatically (that would skip
-    their cooldown); after a library upgrade, some may need a later upgrade.
+  - A library waits while an outdated installed package that links it cannot
+    be upgraded in the same run; upgrading it alone could break that package.
   - Homebrew leaves auto-updating casks out of its outdated list; their own
     updaters are not gated.
   - Not covered: Homebrew itself, recipe/installer code, app self-updaters.
@@ -1057,6 +1108,7 @@ def main(argv=None):
             if not args.verbose:
                 print("Use --verbose for dependency details.", flush=True)
             failed = False
+            ready = {}
             for key in roots:
                 if planner.excluded(key):
                     print(f"SKIP {display_name(key[1])}: excluded")
@@ -1064,34 +1116,38 @@ def main(argv=None):
                 try:
                     closure = planner.closure(key)
                     blockers = planner.blockers(closure)
-                    if blockers:
-                        planner.report_defer(key, closure, args.verbose)
-                        continue
-                    if args.command == "upgrade":
+                    if not blockers and args.command == "upgrade":
                         planner.verify(closure)
                         if planner.closure(key, use_cache=False) != closure:
                             raise CooldownError("dependency graph changed; run again")
                         if any(k[0] == "cask" for k in closure):
                             closure = planner.archive_closure(closure)
                             blockers = planner.blockers(closure)
-                            if blockers:
-                                planner.report_defer(key, closure, args.verbose)
-                                continue
-                            planner.verify(closure)
-                        closure = planner.source_closure(closure)
-                        blockers = planner.blockers(closure)
-                        if blockers:
-                            planner.report_defer(key, closure, args.verbose)
-                            continue
-                        # Homebrew cannot execute a fixed plan atomically: a concurrent brew
-                        # command between this check and the upgrade is not detected.
-                        planner.verify(closure)
-                        print(f"UPGRADE {display_name(key[1])}", flush=True)
-                        brew.upgrade(*key)
-                        planner._source_deps_cache.clear()
+                        if not blockers:
+                            closure = planner.source_closure(closure)
+                            blockers = planner.blockers(closure)
+                    if blockers:
+                        planner.report_defer(key, closure, args.verbose)
                     else:
-                        pending = "; source/archive preflight pending"
-                        print(f"READY {display_name(key[1])} ({len(closure) - 1} dependency candidates checked{pending})")
+                        ready[key] = closure
+                except CooldownError as exc:
+                    print(f"DEFER {display_name(key[1])}: {exc}", file=sys.stderr)
+                    failed = True
+            held = planner.hold_back(ready)
+            for key, closure in ready.items():
+                if key in held:
+                    planner.report_hold(key, *held[key])
+                    continue
+                if args.command == "preview":
+                    print(f"READY {display_name(key[1])} ({len(closure) - 1} dependency candidates checked; "
+                          "source/archive preflight pending)")
+                    continue
+                try:
+                    # Homebrew cannot execute a fixed plan atomically: a concurrent brew
+                    # command between this check and the upgrade is not detected.
+                    planner.verify(closure)
+                    print(f"UPGRADE {display_name(key[1])}", flush=True)
+                    brew.upgrade(*key)
                 except CooldownError as exc:
                     print(f"DEFER {display_name(key[1])}: {exc}", file=sys.stderr)
                     failed = True

@@ -299,6 +299,34 @@ class PlannerTests(unittest.TestCase):
         self.assertNotIn(":".join(key), planner.entries)
 
 
+class HoldBackTests(unittest.TestCase):
+    def plan(self, *formulae):
+        planner = Planner(FakeBrew(), {}, 7, 100)
+        return planner, {item["name"]: planner.add("formula", item) for item in formulae}
+
+    def linked(self, name, *libraries, **changes):
+        installed = [{"version": "0.9", "runtime_dependencies": [
+            {"full_name": library, "declared_directly": True} for library in libraries]}]
+        return formula(name, installed=installed, dependencies=list(libraries), **changes)
+
+    def test_library_waits_for_outdated_dependent(self):
+        planner, keys = self.plan(self.linked("llhttp"), self.linked("node", "llhttp"))
+        self.assertEqual(planner.hold_back({keys["llhttp"]}),
+                         {keys["llhttp"]: (keys["llhttp"], [keys["node"]])})
+        self.assertEqual(planner.hold_back({keys["llhttp"], keys["node"]}), {})
+
+    def test_current_dependent_does_not_hold_library(self):
+        planner, keys = self.plan(self.linked("llhttp"), self.linked("node", "llhttp", outdated=False))
+        self.assertEqual(planner.hold_back({keys["llhttp"]}), {})
+
+    def test_hold_spreads_to_packages_that_pull_the_library_in(self):
+        planner, keys = self.plan(self.linked("protobuf"), self.linked("onnx", "protobuf"),
+                                  self.linked("opencv", "protobuf"))
+        held = planner.hold_back({keys["protobuf"], keys["onnx"]})
+        self.assertEqual(held[keys["onnx"]], (keys["protobuf"], [keys["opencv"]]))
+        self.assertIn(keys["protobuf"], held)
+
+
 class SecurityWarningTests(unittest.TestCase):
     def scan(self, report, code=0, stderr="", verbose=False):
         result = subprocess.CompletedProcess([], code, json.dumps(report), stderr)
@@ -461,6 +489,26 @@ class ExecutionTests(unittest.TestCase):
             path = Path(directory) / "state.json"
             self.assertEqual(self.run_tool(path, "preview", aged=True), (0, []))
             self.assertEqual(self.run_tool(path), (0, [("formula", "homebrew/core/example")]))
+
+    def test_ready_library_is_not_upgraded_before_its_blocked_dependent(self):
+        library = formula("llhttp")
+        node = formula("node", installed=[{"version": "0.9", "runtime_dependencies": [
+            {"full_name": "llhttp", "declared_directly": True}]}])
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "state.json"
+            with state_file(path) as state:
+                observe(state["candidates"], "formula:homebrew/core/llhttp",
+                        fingerprint("formula", library), 100, 7)
+            brew = FakeBrew([library, node])
+
+            def info(kind=None, names=()):
+                return brew.info(kind, names) if kind else {"formulae": [library, node], "casks": []}
+
+            with patch.object(Brew, "info", side_effect=info), patch.object(Brew, "deps", return_value=[]), \
+                    patch.object(Brew, "upgrade") as upgrade, \
+                    patch("brew_cooldown.time.time", return_value=100 + 8 * DAY), patch("builtins.print"):
+                self.assertEqual(main(["upgrade", "--state", str(path)]), 0)
+            upgrade.assert_not_called()
 
     def test_changed_candidate_never_executes_upgrade(self):
         with tempfile.TemporaryDirectory() as directory:
